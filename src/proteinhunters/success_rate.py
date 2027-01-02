@@ -11,6 +11,7 @@ Can also be invoked directly to compare a finished run across all presets:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import json
 import math
@@ -351,18 +352,57 @@ def measure_cdr_contact_fraction(
     }
 
 
+_METRIC_KEYS: dict[str, tuple[str, ...]] = {
+    "iptm": ("iptm", "holo_iptm", "val_iptm", "best_iptm"),
+    "plddt": ("plddt", "holo_plddt", "val_plddt", "binder_plddt", "complex_plddt"),
+    "apo_plddt": ("apo_plddt", "apo_binder_plddt"),
+    "apo_rmsd": (
+        "apo_holo_rmsd",
+        "apo_rmsd",
+        "binder_apo_holo_rmsd_angstrom",
+        "ca_rmsd",
+        "rmsd",
+    ),
+    "rg": ("rg", "holo_rg", "binder_rg"),
+    "ala": ("alanine_fraction", "ala_fraction", "alanine_percentage", "ala"),
+    "ipsae": ("ipsae", "holo_ipsae"),
+    "ligand_buried_fraction": ("ligand_buried_fraction", "f_sasa_buried"),
+    "cyclic_nc_distance": ("cyclic_nc_distance", "nc_distance"),
+    "cdr_contact_fraction": ("cdr_contact_fraction",),
+}
+_MERGE_TARGETS = {"rg": ("binder_rg", "rg"), "ala": ("ala", "alanine_fraction")}
+_STRUCT_KEYS = ("structure_path", "cif_path", "cif", "holo_structure", "holo")
+
+
 def _first_float(metrics: dict[str, Any], *keys: str) -> float | None:
     for k in keys:
         val = metrics.get(k)
-        if val is None or val == "":
+        if val is None or val == "" or isinstance(val, bool):
             continue
         try:
             f = float(val)
-        except (TypeError, ValueError):
+        except (OverflowError, TypeError, ValueError):
             continue
-        if not math.isnan(f):
+        if math.isfinite(f):
             return f
     return None
+
+
+def _metric_value(metrics: dict[str, Any], name: str) -> float | None:
+    val = _first_float(metrics, *_METRIC_KEYS[name])
+    if (
+        val is None
+        and name == "rg"
+        and isinstance(metrics.get("radius_of_gyration"), dict)
+    ):
+        return _first_float(metrics["radius_of_gyration"], "rg_angstrom")
+    return val
+
+
+def _nonempty_strs(mapping: dict[str, Any], *keys: str) -> list[str]:
+    return [
+        s for k in keys if (v := mapping.get(k)) is not None and (s := str(v).strip())
+    ]
 
 
 def evaluate_design(
@@ -375,16 +415,16 @@ def evaluate_design(
     spec = get_preset(preset) if isinstance(preset, str) else preset
     failures: list[str] = []
 
-    iptm = _first_float(metrics, "iptm", "holo_iptm", "val_iptm", "best_iptm")
-    plddt = _first_float(metrics, "plddt", "holo_plddt", "val_plddt", "binder_plddt")
-    apo_plddt = _first_float(metrics, "apo_plddt", "apo_binder_plddt")
-    rmsd = _first_float(metrics, "apo_holo_rmsd", "apo_rmsd", "ca_rmsd", "rmsd")
-    rg = _first_float(metrics, "rg", "holo_rg", "binder_rg")
-    ala = _first_float(metrics, "alanine_fraction", "ala_fraction")
-    ipsae = _first_float(metrics, "ipsae", "holo_ipsae")
-    buried = _first_float(metrics, "ligand_buried_fraction", "f_sasa_buried")
-    nc_dist = _first_float(metrics, "cyclic_nc_distance", "nc_distance")
-    cdr_frac = _first_float(metrics, "cdr_contact_fraction")
+    iptm = _metric_value(metrics, "iptm")
+    plddt = _metric_value(metrics, "plddt")
+    apo_plddt = _metric_value(metrics, "apo_plddt")
+    rmsd = _metric_value(metrics, "apo_rmsd")
+    rg = _metric_value(metrics, "rg")
+    ala = _metric_value(metrics, "ala")
+    ipsae = _metric_value(metrics, "ipsae")
+    buried = _metric_value(metrics, "ligand_buried_fraction")
+    nc_dist = _metric_value(metrics, "cyclic_nc_distance")
+    cdr_frac = _metric_value(metrics, "cdr_contact_fraction")
 
     if spec.min_iptm is not None and (iptm is None or iptm < spec.min_iptm):
         failures.append(f"iptm<{spec.min_iptm}")
@@ -448,24 +488,282 @@ def summarize_presets(
     return out
 
 
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    if path.is_file():
+        with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    return None
+
+
+def _resolve_existing_path(
+    raw_path: str | Path, run_dir: Path, campaign_dir: Path | None = None
+) -> Path | None:
+    p = Path(raw_path)
+    if campaign_dir is not None and "0_design" in p.parts:
+        relocated = campaign_dir.joinpath(*p.parts[p.parts.index("0_design") :])
+        if relocated.is_file():
+            return relocated
+    if not p.is_absolute():
+        for base in (run_dir, campaign_dir):
+            if base is not None and (base / p).is_file():
+                return base / p
+    return p if p.is_file() else None
+
+
+def _metric_sig(record: dict[str, Any]) -> tuple[float | None, ...]:
+    return tuple(_metric_value(record, name) for name in _METRIC_KEYS)
+
+
+def _record_struct_sig(
+    record: dict[str, Any],
+    run_dir: Path,
+    campaign_dir: Path,
+    fallback_cif: Path | None = None,
+) -> str | None:
+    raw = _nonempty_strs(record, *_STRUCT_KEYS, "reused_fold")
+    for path_str in raw:
+        if (
+            resolved := _resolve_existing_path(path_str, run_dir, campaign_dir)
+        ) is not None:
+            return str(resolved.resolve())
+    if fallback_cif is not None and fallback_cif.is_file():
+        return str(fallback_cif.resolve())
+    return raw[0] if raw else None
+
+
+def _match_candidates(
+    items: list[tuple[Path | None, dict[str, Any]]],
+    target_seq: str,
+    run_dir: Path,
+    campaign_dir: Path,
+    *,
+    allow_sole_without_seq: bool = False,
+) -> tuple[str, tuple[Path | None, dict[str, Any]] | None]:
+    if not target_seq and not allow_sole_without_seq:
+        return "empty", None
+    matches = (
+        [it for it in items if it[1].get("seq") == target_seq] if target_seq else items
+    )
+    if not matches:
+        return "empty", None
+    if not target_seq and len(matches) > 1:
+        return "ambiguous", None
+    first_sig = _metric_sig(matches[0][1])
+    first_struct = _record_struct_sig(
+        matches[0][1], run_dir, campaign_dir, matches[0][0]
+    )
+    for fb, cand in matches[1:]:
+        if _metric_sig(cand) != first_sig:
+            return "ambiguous", None
+        cand_struct = _record_struct_sig(cand, run_dir, campaign_dir, fb)
+        if first_struct and cand_struct and cand_struct != first_struct:
+            return "ambiguous", None
+    return "ok", matches[0]
+
+
+def _load_hq_index(
+    campaign_dir: Path, run_dir: Path
+) -> dict[tuple[str, str, str], dict[str, Any] | None]:
+    by_seq: dict[tuple[str, str, str], dict[str, Any] | None] = {}
+    hq_path = campaign_dir / "high_quality_designs.csv"
+    if not hq_path.is_file():
+        return by_seq
+    with hq_path.open(encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            key = tuple(
+                (row.get(c) or "").strip() for c in ("run_id", "cycle", "binder_seq")
+            )
+            if not all(key):
+                continue
+            if key not in by_seq:
+                by_seq[key] = row
+            elif by_seq[key] is not None:
+                prev = by_seq[key]
+                prev_struct = _record_struct_sig(prev, run_dir, campaign_dir)
+                row_struct = _record_struct_sig(row, run_dir, campaign_dir)
+                if _metric_sig(prev) != _metric_sig(row) or (
+                    prev_struct and row_struct and prev_struct != row_struct
+                ):
+                    by_seq[key] = None
+    return by_seq
+
+
+def _merge_metrics(rec: dict[str, Any], source: dict[str, Any]) -> None:
+    for name in _METRIC_KEYS:
+        if _metric_value(rec, name) is None:
+            val = _metric_value(source, name)
+            if val is not None:
+                for out_key in _MERGE_TARGETS.get(name, (name,)):
+                    rec[out_key] = val
+
+
+def _find_cycle_candidate(
+    cycle_dir: Path, target_seq: str, run_dir: Path, campaign_dir: Path
+) -> tuple[str, Path | None, dict[str, Any] | None]:
+    seq = target_seq
+    cycle_data = _read_json_dict(cycle_dir / "cycle.json")
+    if cycle_data is not None:
+        seq = seq or str(cycle_data.get("selected_sequence") or "").strip()
+        raw_cands = cycle_data.get("candidates")
+        if isinstance(raw_cands, list):
+            items = [
+                (cycle_dir / f"candidate-{i:03d}" / "holo.cif", c)
+                for i, c in enumerate(raw_cands)
+                if isinstance(c, dict)
+            ]
+            status, hit = _match_candidates(
+                items,
+                seq,
+                run_dir,
+                campaign_dir,
+                allow_sole_without_seq=True,
+            )
+            if status == "ok" and hit is not None:
+                return seq or str(hit[1].get("seq") or "").strip(), hit[0], hit[1]
+            if status == "ambiguous":
+                return "", None, None
+    if seq and cycle_dir.is_dir():
+        items = [
+            (mf.parent / "holo.cif", loaded)
+            for mf in sorted(cycle_dir.glob("candidate-*/metrics.json"))
+            if (loaded := _read_json_dict(mf)) is not None
+        ]
+        status, hit = _match_candidates(items, seq, run_dir, campaign_dir)
+        if status == "ok" and hit is not None:
+            return seq or str(hit[1].get("seq") or "").strip(), hit[0], hit[1]
+        if status == "ambiguous":
+            return "", None, None
+    return seq, None, None
+
+
 def _load_records(run_dir: Path) -> list[dict[str, Any]]:
     csv_path = run_dir / "campaign" / "summary_all_runs.csv"
     if not csv_path.is_file():
         csv_path = run_dir / "summary_all_runs.csv"
+    if not csv_path.is_file():
+        return []
+
+    campaign_dir = csv_path.parent
+    hq_by_seq = _load_hq_index(campaign_dir, run_dir)
     records: list[dict[str, Any]] = []
-    if csv_path.is_file():
-        with csv_path.open(encoding="utf-8") as fh:
-            for row in csv.DictReader(fh):
-                best_cyc = row.get("best_cycle")
-                rec: dict[str, Any] = dict(row)
-                if best_cyc not in (None, ""):
-                    rec.setdefault(
-                        "iptm",
-                        row.get(f"cycle_{best_cyc}_iptm") or row.get("best_score"),
-                    )
-                    rec.setdefault("plddt", row.get(f"cycle_{best_cyc}_plddt"))
-                    rec.setdefault("ipsae", row.get(f"cycle_{best_cyc}_ipsae"))
+    with csv_path.open(encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            rec: dict[str, Any] = dict(row)
+            best_cyc: int | None = None
+            if row.get("best_cycle") not in (None, ""):
+                with contextlib.suppress(TypeError, ValueError):
+                    best_cyc = int(row["best_cycle"])
+            if best_cyc is None or best_cyc < 0:
                 records.append(rec)
+                continue
+
+            best_seq = (row.get("best_sequence") or "").strip()
+            cyc_seq = (row.get(f"cycle_{best_cyc}_sequence") or "").strip()
+            seq_conflict = bool(best_seq and cyc_seq and best_seq != cyc_seq)
+            if not seq_conflict:
+                iptm_src = (
+                    (f"cycle_{best_cyc}_iptm", "best_score")
+                    if row.get("selection_metric") in (None, "", "iptm")
+                    else (f"cycle_{best_cyc}_iptm",)
+                )
+                for field, src_keys in (
+                    ("iptm", iptm_src),
+                    ("plddt", (f"cycle_{best_cyc}_plddt",)),
+                    ("ipsae", (f"cycle_{best_cyc}_ipsae",)),
+                ):
+                    if _metric_value(rec, field) is None:
+                        val = _first_float(row, *src_keys)
+                        if val is not None:
+                            rec[field] = val
+
+            run_id = (row.get("run_id") or "").strip()
+            seq = best_seq or cyc_seq
+            run_subdir = next(
+                (
+                    d
+                    for n in (f"run_{run_id}", run_id)
+                    if run_id and (d := campaign_dir / "0_design" / n).is_dir()
+                ),
+                None,
+            )
+
+            raw_structs: list[str] = []
+            fallbacks: list[Path] = []
+            if best_cyc == 0 and run_subdir is not None:
+                init_dir = run_subdir / "initial"
+                init_metrics = _read_json_dict(init_dir / "metrics.json")
+                init_seq = (
+                    str(
+                        init_metrics.get("seq")
+                        or init_metrics.get("binder_seq")
+                        or init_metrics.get("sequence")
+                        or ""
+                    ).strip()
+                    if init_metrics is not None
+                    else ""
+                )
+                if init_metrics is not None and not (
+                    seq and init_seq and init_seq != seq
+                ):
+                    _merge_metrics(rec, init_metrics)
+                    raw_structs.extend(
+                        _nonempty_strs(init_metrics, *_STRUCT_KEYS, "reused_fold")
+                    )
+                if not (seq and init_seq and init_seq != seq):
+                    fallbacks.extend(
+                        (
+                            init_dir / "holo.cif",
+                            run_subdir / f"benchmark_r{run_id}_c0.cif",
+                        )
+                    )
+            elif best_cyc >= 1 and run_subdir is not None:
+                seq, fb_cif, cand = _find_cycle_candidate(
+                    run_subdir / f"cycle-{best_cyc:03d}", seq, run_dir, campaign_dir
+                )
+                if cand is not None:
+                    _merge_metrics(rec, cand)
+                    raw_structs.extend(
+                        _nonempty_strs(cand, *_STRUCT_KEYS, "reused_fold")
+                    )
+                if fb_cif is not None:
+                    fallbacks.append(fb_cif)
+
+            if (
+                run_id
+                and seq
+                and (hq_row := hq_by_seq.get((run_id, str(best_cyc), seq))) is not None
+            ):
+                _merge_metrics(rec, hq_row)
+                raw_structs.extend(_nonempty_strs(hq_row, *_STRUCT_KEYS))
+
+            explicit_structs = _nonempty_strs(rec, *_STRUCT_KEYS)
+            has_valid_explicit = any(
+                _resolve_existing_path(sp, run_dir, campaign_dir) is not None
+                for sp in explicit_structs
+            )
+            if not has_valid_explicit:
+                chosen = (
+                    next(
+                        (
+                            str(p)
+                            for r in raw_structs
+                            if (p := _resolve_existing_path(r, run_dir, campaign_dir))
+                        ),
+                        None,
+                    )
+                    or next((str(fb) for fb in fallbacks if fb.is_file()), None)
+                    or (
+                        raw_structs[0]
+                        if (raw_structs and not explicit_structs)
+                        else None
+                    )
+                )
+                if chosen is not None:
+                    rec["structure_path"] = rec["cif"] = chosen
+
+            records.append(rec)
     return records
 
 
@@ -512,10 +810,20 @@ def main(argv: list[str] | None = None) -> int:
 
     records = _load_records(args.run_dir)
     if args.cdr_positions:
+        campaign_dir = (
+            args.run_dir / "campaign"
+            if (args.run_dir / "campaign").is_dir()
+            else args.run_dir
+        )
         for rec in records:
-            sp = rec.get("structure_path") or rec.get("cif_path")
-            if sp and Path(sp).is_file():
-                rec.update(measure_cdr_contact_fraction(sp, args.cdr_positions))
+            for sp in _nonempty_strs(rec, *_STRUCT_KEYS):
+                if (
+                    resolved := _resolve_existing_path(sp, args.run_dir, campaign_dir)
+                ) is not None:
+                    rec.update(
+                        measure_cdr_contact_fraction(resolved, args.cdr_positions)
+                    )
+                    break
     summary = summarize_presets(records, args.preset)
     if args.json:
         print(json.dumps(summary, indent=2))
