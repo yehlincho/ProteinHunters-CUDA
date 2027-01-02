@@ -32,11 +32,9 @@ class MpnnNativeSession:
     def __init__(self, binary, weights, *, environment=None, timeout=600):
         self.binary = str(Path(binary).resolve())
 
-        path = Path(weights)
-        self.weights_dir = path.parent if path.suffix else path
-        self.weights = str(
-            (path if path.suffix else self.weights_dir / self.STARTUP_BLOB).resolve()
-        )
+        startup_path, weights_dir = native_startup_blob(weights)
+        self.weights_dir = weights_dir
+        self.weights = str(startup_path.resolve())
         self.environment = dict(os.environ if environment is None else environment)
         self.timeout = timeout
         if not math.isfinite(timeout) or timeout <= 0:
@@ -209,3 +207,34 @@ class MpnnNativeSession:
 
     def __exit__(self, *_):
         self.close()
+
+
+def native_startup_blob(weights, *, startup_blob=None):
+    """Resolve ``(startup_path, weights_dir)`` consistently for preflight and startup."""
+    path = Path(weights)
+    is_file_like = path.is_file() or (bool(path.suffix) and not path.is_dir())
+    weights_dir = path.parent if is_file_like else path
+    default_blob = (
+        MpnnNativeSession.STARTUP_BLOB if startup_blob is None else startup_blob
+    )
+    startup_path = path if is_file_like else weights_dir / default_blob
+    return startup_path, weights_dir
+
+
+def resolve_native_weights(weights, architecture, checkpoint=None):
+    """Return ``(startup_path, supported)`` using ``MpnnNativeSession`` lookup rules."""
+    startup_path, weights_dir = native_startup_blob(weights)
+    startup_ok = startup_path.is_file() and startup_path.stat().st_size > 0
+    ckpt = MpnnNativeSession._checkpoint(architecture, checkpoint)
+    if (
+        not startup_ok
+        or architecture not in MpnnNativeSession.ARCHITECTURES
+        or ckpt is None
+    ):
+        return startup_path, False
+    if architecture == "ligand_mpnn":
+        periodic = weights_dir / "periodic_table.bin"
+        if not (periodic.is_file() and periodic.stat().st_size > 0):
+            return startup_path, False
+    blob = weights_dir / MpnnNativeSession.blob_name(ckpt)
+    return startup_path, blob.is_file() and blob.stat().st_size > 0

@@ -99,3 +99,12 @@ def test_every_cli_option_has_help_text(builder):
         if action.option_strings and not (action.help or "").strip()
     ]
     assert undocumented == []
+
+
+def test_hallucination_steps_help_matches_generation_default(capsys):
+    from proteinhunters.hallucination_recipes import GENERATION_DEFAULTS
+
+    text = help_text(capsys, ["--help"])
+    expected = f"(default {GENERATION_DEFAULTS['hallucination_steps']})"
+    assert expected in text
+    assert "(default 125)" not in text

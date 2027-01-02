@@ -35,7 +35,7 @@ Every generation run explicitly selects both `--workflow` (design method) and `-
 |---|---|---|---|
 | `cycling` *(default; alias `percent_x`)* | Protein-Hunter cycling starting from masked `X` sequence + MPNN | 8 cycles (draw 8 MPNN, refold top 2) | General binder cycling across all 11 open models |
 | `gumbel` | Same cycling loop as `cycling`, differing only in initial state (Gumbel-softmax profile) | 8 cycles (draw 8 MPNN, refold top 2) | Supported on 8 open models (all except `chai1`) |
-| `hallucination` | BoltzDesign1 distogram gradient search + MPNN + independent validation | 125 steps (75/45/5), LR `0.2` | Add `--hallucination-recipe panel-v1` for per-model presets |
+| `hallucination` | BoltzDesign1 distogram gradient search + MPNN + independent validation | 50 steps, LR `0.2` (`--hallucination-steps 125` for full BoltzDesign1 schedule) | Add `--hallucination-recipe panel-v1` for per-model presets |
 
 ### Model Capability Gates (`proteinhunters-doctor --list-models`)
 
@@ -67,7 +67,7 @@ Every generation run explicitly selects both `--workflow` (design method) and `-
   proteinhunters-generate --workflow hallucination --hallucination-recipe panel-v1 \
     --model boltz2 --target-seq "$TARGET" --binder-length 120 --designs 3 --gpu 0 --output runs/halluc
   ```
-  *Opt-in faster hallucination:* add `--hallucination-steps 50` (see [docs/performance.md](../../docs/performance.md)).
+  *Full-length BoltzDesign1 schedule:* add `--hallucination-steps 125` (default is `50`; see [docs/performance.md](../../docs/performance.md)).
 * **Multimer protein target:** repeat `--target-seq` or colon-separate (`CHAIN1:CHAIN2`); example `multimer_target`.
 * **Small-molecule binder:** pass `--ligand-ccd SAM` or `--ligand-smiles "..."` (repeatable); example `small_molecule`.
   ```sh

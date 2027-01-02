@@ -83,10 +83,13 @@ Germinal's declared nanobody layout, in `tests/test_antibody_crossref.py`.
 ANARCI runs `hmmscan`, so HMMER must be on `PATH`; when it is absent, or the
 sequence is not recognised as an antibody domain, the run stops with the reason
 rather than guessing ranges.
-Antibody auto-selection requires a converted native ABMPNN checkpoint or
-`abmpnn.pt` in LigandMPNN's `model_params/` directory for the Torch backend.
-Supply that checkpoint separately, or explicitly select a checkpoint installed
-by setup with `--mpnn-model soluble_mpnn`.
+For positive-cycle antibody runs on protein-only targets (ligand and nucleic
+targets take precedence for `ligand_mpnn`), `--mpnn-model auto` uses
+ABMPNN when a non-empty converted native checkpoint (`abmpnn.bin` alongside its
+native startup blob) or `abmpnn.pt` in LigandMPNN's `model_params/` directory is
+present; otherwise it warns on `stderr` and falls back to `soluble_mpnn`.
+Passing `--mpnn-model abmpnn` explicitly with `--cycles > 0` requires those
+weights and fails fast before starting GPU workers if neither is installed.
 
 Model identifiers include `boltz2`, `rosettafold3`, `opendde`,
 `intellifold2`, `openbind0`, `mol1`, `chai1`, `esmfold2`, and

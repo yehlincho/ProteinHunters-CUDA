@@ -280,3 +280,240 @@ def test_panel_assessment_preserves_explicit_validation_and_seed_overrides():
         args.apo_rmsd_threshold,
         args.binder_rg_threshold,
     ) == (0.9, 2, 16)
+
+
+@pytest.mark.parametrize("case", ["missing", "zero_byte", "no_startup_blob"])
+def test_abmpnn_auto_fallback_handles_missing_or_empty_weights(tmp_path, capsys, case):
+    from proteinhunters.mpnn_native import MpnnNativeSession
+    from proteinhunters.workflows import generate
+
+    native_bin = tmp_path / "cf-mpnn"
+    native_bin.write_bytes(b"bin")
+    native_bin.chmod(0o755)
+    wdir = tmp_path / "weights"
+    wdir.mkdir()
+    if case == "zero_byte":
+        (wdir / MpnnNativeSession.STARTUP_BLOB).write_bytes(b"ok")
+        (wdir / "abmpnn.bin").write_bytes(b"")
+    elif case == "no_startup_blob":
+        (wdir / "abmpnn.bin").write_bytes(b"ok")
+
+    args = Namespace(
+        mpnn_model="auto",
+        binder_type="antibody",
+        cycles=1,
+        mpnn_native=str(native_bin),
+        mpnn_native_weights=str(wdir),
+        mpnn_entrypoint=str(tmp_path / "run.py"),
+    )
+    targets = [{"protein": {"id": "B", "sequence": "EFG"}}]
+    _, note = generate.resolve_mpnn_setup(args, targets)
+    assert args.mpnn_model == "soluble_mpnn"
+    assert args.mpnn_model_requested == "auto"
+    assert note and "soluble_mpnn" in note
+    assert "falling back to soluble_mpnn" in capsys.readouterr().err
+
+
+def test_abmpnn_sibling_blob_symlink_torch_fallback_and_cycles_zero(tmp_path, capsys):
+    from proteinhunters.mpnn_native import MpnnNativeSession
+    from proteinhunters.workflows import generate
+
+    targets = [{"protein": {"id": "B", "sequence": "EFG"}}]
+    native_bin = tmp_path / "cf-mpnn"
+    native_bin.write_bytes(b"bin")
+    native_bin.chmod(0o755)
+    wdir = tmp_path / "weights"
+    wdir.mkdir()
+    startup = wdir / MpnnNativeSession.STARTUP_BLOB
+    startup.write_bytes(b"ok")
+    (wdir / "abmpnn.bin").write_bytes(b"ok")
+
+    # Startup-file --mpnn-native-weights finds sibling abmpnn.bin (matching MpnnNativeSession)
+    sibling_args = Namespace(
+        mpnn_model="abmpnn",
+        binder_type="antibody",
+        cycles=1,
+        mpnn_native=str(native_bin),
+        mpnn_native_weights=str(startup),
+        mpnn_entrypoint=str(tmp_path / "missing/run.py"),
+    )
+    resolved_weights, note = generate.resolve_mpnn_setup(sibling_args, targets)
+    assert resolved_weights == startup and note is None
+
+    # Nonstandard startup filename suffix (e.g. startup.alt) resolves identically in preflight & startup
+    from proteinhunters.mpnn_native import native_startup_blob
+
+    alt_startup = wdir / "startup.alt"
+    alt_startup.write_bytes(b"ok")
+    alt_args = Namespace(
+        mpnn_model="abmpnn",
+        binder_type="antibody",
+        cycles=1,
+        mpnn_native=str(native_bin),
+        mpnn_native_weights=str(alt_startup),
+        mpnn_entrypoint=str(tmp_path / "missing/run.py"),
+    )
+    resolved_alt, note = generate.resolve_mpnn_setup(alt_args, targets)
+    assert resolved_alt == alt_startup and note is None
+    assert native_startup_blob(resolved_alt) == (alt_startup, wdir)
+    assert MpnnNativeSession(native_bin, resolved_alt).weights == str(
+        alt_startup.resolve()
+    )
+
+    # Extensionless startup file/symlink resolves identically to .bin/.alt files
+    noext_startup = wdir / "startup_noext"
+    noext_startup.write_bytes(b"ok")
+    noext_link = wdir / "startup_link"
+    noext_link.symlink_to(noext_startup)
+    for candidate in (noext_startup, noext_link):
+        noext_args = Namespace(
+            mpnn_model="abmpnn",
+            binder_type="antibody",
+            cycles=1,
+            mpnn_native=str(native_bin),
+            mpnn_native_weights=str(candidate),
+            mpnn_entrypoint=str(tmp_path / "missing/run.py"),
+        )
+        resolved_noext, note = generate.resolve_mpnn_setup(noext_args, targets)
+        assert resolved_noext == candidate and note is None
+        assert native_startup_blob(resolved_noext) == (candidate, wdir)
+        assert MpnnNativeSession(native_bin, resolved_noext).weights == str(
+            candidate.resolve()
+        )
+
+    real_mpnn = tmp_path / "real_mpnn"
+    (real_mpnn / "model_params").mkdir(parents=True)
+    real_run = real_mpnn / "run.py"
+    real_run.write_text("")
+    (real_mpnn / "model_params/abmpnn.pt").write_bytes(b"ok")
+    (real_mpnn / "model_params/solublempnn_v_48_020.pt").write_bytes(b"ok")
+    link_run = tmp_path / "run_link.py"
+    link_run.symlink_to(real_run)
+
+    # Missing Torch entrypoint script cannot promise a usable Torch backend even if model_params exists
+    missing_ep_args = Namespace(
+        mpnn_model="abmpnn",
+        binder_type="antibody",
+        cycles=1,
+        mpnn_native=None,
+        mpnn_native_weights=None,
+        mpnn_entrypoint=str(real_mpnn / "missing_run.py"),
+    )
+    with pytest.raises(FileNotFoundError, match="abmpnn"):
+        generate.resolve_mpnn_setup(missing_ep_args, targets)
+
+    # Unusable native dir (missing startup blob) + valid symlinked Torch abmpnn.pt -> drops native
+    bad_wdir = tmp_path / "bad_weights"
+    bad_wdir.mkdir()
+    torch_ab_args = Namespace(
+        mpnn_model="abmpnn",
+        binder_type="antibody",
+        cycles=1,
+        mpnn_native=str(native_bin),
+        mpnn_native_weights=str(bad_wdir),
+        mpnn_entrypoint=str(link_run),
+    )
+    resolved_weights, note = generate.resolve_mpnn_setup(torch_ab_args, targets)
+    assert resolved_weights is None and note is None
+
+    # Unusable native dir + missing abmpnn.pt + valid Torch soluble -> falls back and drops native
+    (real_mpnn / "model_params/abmpnn.pt").unlink()
+    fallback_args = Namespace(
+        mpnn_model="auto",
+        binder_type="antibody",
+        cycles=1,
+        mpnn_native=str(native_bin),
+        mpnn_native_weights=str(bad_wdir),
+        mpnn_entrypoint=str(link_run),
+    )
+    resolved_weights, note = generate.resolve_mpnn_setup(fallback_args, targets)
+    assert fallback_args.mpnn_model == "soluble_mpnn"
+    assert resolved_weights is None and note is not None
+    assert "falling back to soluble_mpnn" in capsys.readouterr().err
+
+    # --cycles 0 skips MPNN resolution, warnings, config rewrites, and native startup
+    c0_args = Namespace(
+        mpnn_model="auto",
+        binder_type="antibody",
+        cycles=0,
+        mpnn_native=str(native_bin),
+        mpnn_native_weights=str(bad_wdir),
+        mpnn_entrypoint=str(tmp_path / "missing/run.py"),
+    )
+    assert generate.resolve_mpnn_setup(c0_args, targets) == (None, None)
+    assert c0_args.mpnn_model == "auto"
+    assert capsys.readouterr().err == ""
+
+
+def test_abmpnn_explicit_fails_fast_and_auto_fallback_records_config(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+    import subprocess
+
+    from proteinhunters.workflows import generate
+
+    base_argv = [
+        "--workflow",
+        "hallucination",
+        "--model",
+        "boltz2",
+        "--binder-type",
+        "antibody",
+        "--binder-seq",
+        "QVQLVESGGGLVQAGGSLRLSCAAS",
+        "--cdr-positions",
+        "10-15",
+        "--target-seq",
+        "ACDEFGHIK",
+        "--msa-mode",
+        "single",
+        "--binary",
+        "b",
+        "--weights-root",
+        "w",
+        "--featurizer",
+        "f",
+        "--gradient-binary",
+        "g",
+        "--mpnn-python",
+        "p",
+        "--mpnn-entrypoint",
+        str(tmp_path / "missing_mpnn/run.py"),
+        "--no-mpnn-native",
+    ]
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda *a, **kw: pytest.fail("must fail before GPU")
+    )
+    monkeypatch.setattr(
+        generate,
+        "NativeSession",
+        lambda *a, **kw: pytest.fail("must fail before worker"),
+    )
+    with pytest.raises(FileNotFoundError, match="abmpnn"):
+        generate.main(
+            [
+                *base_argv,
+                "--mpnn-model",
+                "abmpnn",
+                "--output",
+                str(tmp_path / "fail_out"),
+            ]
+        )
+    assert not (tmp_path / "fail_out").exists()
+
+    # Auto fallback updates configuration.json before worker startup
+    class StopAtWorker(Exception):
+        pass
+
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "GPU-fixture")
+    monkeypatch.setattr(
+        generate, "NativeSession", lambda *a, **kw: (_ for _ in ()).throw(StopAtWorker)
+    )
+    out = tmp_path / "fallback_out"
+    with pytest.raises(StopAtWorker):
+        generate.main([*base_argv, "--output", str(out)])
+    cfg = json.loads((out / "configuration.json").read_text())
+    assert cfg["mpnn_model"] == "soluble_mpnn"
+    assert cfg["mpnn_model_requested"] == "auto"
+    assert "falling back to soluble_mpnn" in capsys.readouterr().err

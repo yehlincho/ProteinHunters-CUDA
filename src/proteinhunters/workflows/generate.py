@@ -63,7 +63,11 @@ from proteinhunters.metrics import (
 )
 from proteinhunters.model_catalog import COMPANIONS, SOFT_MODELS
 from proteinhunters.mpnn import MpnnSession
-from proteinhunters.mpnn_native import MpnnNativeSession
+from proteinhunters.mpnn_native import (
+    MpnnNativeSession,
+    native_startup_blob,
+    resolve_native_weights,
+)
 from proteinhunters.msa import env_truthy
 from proteinhunters.native import NativeSession
 from proteinhunters.nucleic_redesign import redesign_nucleic, reverse_complement
@@ -1747,7 +1751,7 @@ def build_parser():
         "--hallucination-steps",
         type=int,
         default=GENERATION_DEFAULTS["hallucination_steps"],
-        help="total gradient optimization steps for hallucination (default 125)",
+        help=f"total gradient optimization steps for hallucination (default {GENERATION_DEFAULTS['hallucination_steps']})",
     )
     halluc.add_argument(
         "--hallucination-lr",
@@ -2095,7 +2099,7 @@ def build_parser():
         "--mpnn_seed",
         type=int,
         default=111,
-        help="MPNN sampling seed, fixed across cycles and designs",
+        help="base MPNN sampling seed (default 111; offset per design/seed for antibody runs and --hallucination-recipe presets)",
     )
     design.add_argument(
         "--omit-AA",
@@ -2299,6 +2303,78 @@ def validate_msa_options(args):
             "--msa-refresh cannot be combined with --msa-mode cache-only or --offline"
         )
     return offline
+
+
+def _nonempty_file(path):
+    return path.is_file() and path.stat().st_size > 0
+
+
+def _torch_checkpoint(entrypoint, pt_name):
+    if not entrypoint:
+        return None
+    script = Path(entrypoint)
+    if not script.is_file():
+        return None
+    return script.resolve().parent / "model_params" / pt_name
+
+
+def resolve_mpnn_setup(args, targets):
+    """Resolve MPNN weights before GPU startup; skips all MPNN checks when cycles == 0.
+
+    Returns ``(native_weights, fallback_note)``. Uses ``resolve_native_weights`` (same
+    parent-directory sibling lookup as ``MpnnNativeSession``) and symlink-resolved
+    Torch ``model_params/`` lookup (matching ``redesign.py``). When ``--mpnn-model auto``
+    selects ``abmpnn`` without usable weights, warns on stderr and switches to
+    ``soluble_mpnn``. Drops unusable ``native_weights`` when a valid Torch checkpoint
+    is available so native startup does not abort a valid Torch run. Fails fast when
+    explicit ``--mpnn-model abmpnn`` lacks weights.
+    """
+    if getattr(args, "cycles", 1) == 0:
+        return None, None
+
+    native_weights = None
+    if getattr(args, "mpnn_native", None) and _nonempty_file(Path(args.mpnn_native)):
+        native_weights = Path(
+            args.mpnn_native_weights or Path(args.mpnn_native).parent / "mpnn/weights"
+        )
+    requested = getattr(args, "mpnn_model", "auto")
+    selected = mpnn_model_type(
+        targets, getattr(args, "binder_type", "protein"), requested
+    )
+    if selected == "na_mpnn":
+        return native_weights, None
+
+    def _availability(model_name):
+        arch, pt_name = CHECKPOINTS[model_name]
+        has_native = (
+            native_weights is not None
+            and resolve_native_weights(native_weights, arch, pt_name)[1]
+        )
+        torch_ckpt = _torch_checkpoint(getattr(args, "mpnn_entrypoint", None), pt_name)
+        has_torch = bool(torch_ckpt is not None and _nonempty_file(torch_ckpt))
+        return has_native, has_torch, torch_ckpt
+
+    has_native, has_torch, torch_ckpt = _availability(selected)
+    fallback_note = None
+
+    if requested == "auto" and selected == "abmpnn" and not (has_native or has_torch):
+        args.mpnn_model_requested = "auto"
+        args.mpnn_model = "soluble_mpnn"
+        selected = "soluble_mpnn"
+        fallback_note = "abmpnn weights not found; falling back to soluble_mpnn"
+        print(f"[generate] Warning: {fallback_note}", file=sys.stderr, flush=True)
+        has_native, has_torch, torch_ckpt = _availability(selected)
+    elif requested == "abmpnn" and not (has_native or has_torch):
+        raise FileNotFoundError(
+            "Requested --mpnn-model abmpnn requires non-empty weights: "
+            f"native abmpnn.bin (with {MpnnNativeSession.STARTUP_BLOB}) or Torch "
+            f"{torch_ckpt or 'model_params/abmpnn.pt'}"
+        )
+
+    if native_weights is not None and not has_native and has_torch:
+        native_weights = None
+
+    return native_weights, fallback_note
 
 
 def validate_quality_thresholds(args):
@@ -2749,6 +2825,8 @@ def main(argv=None):
     unset = [name for name in needed if not getattr(args, name)]
     if unset:
         parser.error(unresolved_message(unset))
+    targets = template["sequences"][len(binder_strands(template)) :]
+    native_weights, abmpnn_fallback = resolve_mpnn_setup(args, targets)
     import subprocess
 
     gpu = subprocess.check_output(
@@ -2849,44 +2927,13 @@ def main(argv=None):
         mpnn = MpnnSession(args.mpnn_python, redesigner, environment=environment)
 
         native_mpnn = None
-        native_weights = None
-        if getattr(args, "mpnn_native", None) and Path(args.mpnn_native).is_file():
-            native_weights = Path(
-                args.mpnn_native_weights
-                or Path(args.mpnn_native).parent / "mpnn/weights"
+        if abmpnn_fallback:
+            timing["mpnn_abmpnn_fallback"] = abmpnn_fallback
+        if args.cycles > 0 and native_weights is not None:
+            startup_blob, _ = native_startup_blob(
+                native_weights, startup_blob=MpnnNativeSession.STARTUP_BLOB
             )
-        if (
-            args.mpnn_model == "auto"
-            and mpnn_model_type(targets, args.binder_type, args.mpnn_model) == "abmpnn"
-        ):
-            has_native_abmpnn = bool(
-                native_weights
-                and (
-                    (
-                        native_weights.is_dir()
-                        and (native_weights / "abmpnn.bin").is_file()
-                    )
-                    or native_weights.name == "abmpnn.bin"
-                )
-            )
-            has_torch_abmpnn = bool(
-                getattr(args, "mpnn_entrypoint", None)
-                and (
-                    Path(args.mpnn_entrypoint).parent / "model_params" / "abmpnn.pt"
-                ).is_file()
-            )
-            if not has_native_abmpnn and not has_torch_abmpnn:
-                args.mpnn_model = "soluble_mpnn"
-                timing["mpnn_abmpnn_fallback"] = (
-                    "abmpnn weights not found; falling back to soluble_mpnn"
-                )
-        if native_weights is not None:
-            startup_blob = (
-                native_weights
-                if native_weights.suffix == ".bin"
-                else native_weights / MpnnNativeSession.STARTUP_BLOB
-            )
-            if startup_blob.is_file():
+            if _nonempty_file(startup_blob):
                 native_mpnn = MpnnNativeSession(
                     args.mpnn_native, native_weights, environment=environment
                 )

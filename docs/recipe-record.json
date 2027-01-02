@@ -5,18 +5,18 @@
       "id": "hallucination-default",
       "method": "hallucination",
       "status": "default",
-      "setting": "--hallucination-recipe tuned with the 50-step staged search (pass --hallucination-steps 125 for full BoltzDesign1 length)",
+      "setting": "50-step staged search (opt-in --hallucination-recipe tuned or panel-v1 for per-model settings; pass --hallucination-steps 125 for full BoltzDesign1 length)",
       "checks": {"hallucination_steps": 50, "hallucination_optimizer": "sgd", "hallucination_recycles": 0},
       "evidence": "docs/usage.md",
-      "note": "The shipped search. Per-designer start, scale and learning rate are in docs/usage.md."
+      "note": "Default hallucination step count is 50 (GENERATION_DEFAULTS['hallucination_steps'])."
     },
     {
-      "id": "hallucination-fast",
+      "id": "hallucination-full",
       "method": "hallucination",
       "status": "opt-in",
-      "setting": "--hallucination-steps 50",
-      "evidence": "docs/performance.md",
-      "note": "About 0.55 times the wall time. Yield is not shown to change, and esmfold2_fast needs checking before use. Not qualified as a default."
+      "setting": "--hallucination-steps 125",
+      "evidence": "docs/usage.md",
+      "note": "Full 125-step BoltzDesign1 schedule (75/45/5)."
     },
     {
       "id": "cycling-default",
