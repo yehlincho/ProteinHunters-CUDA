@@ -1,6 +1,7 @@
 """No CDR coordinates or antigen pose may leak into a framework template."""
 
 import copy
+import json
 
 import gemmi
 import pytest
@@ -206,6 +207,292 @@ def test_non_antibody_and_gradient_defaults_are_unchanged():
         policy_args("openbind0", "--binder-type", "protein")
     )
     validate_antibody_template_default(policy_args("openbind0", "--workflow", "gumbel"))
+    validate_antibody_template_default(policy_args("esmfold2", "--workflow", "gumbel"))
+    validate_antibody_template_default(
+        policy_args("esmfold2", "--workflow", "gumbel", "--cycling-init", "gaussian")
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "extra", "unsupported"),
+    [
+        ("esmfold2", ["--workflow", "gumbel"], "esmfold2"),
+        ("esmfold2_fast", ["--workflow", "gumbel"], "esmfold2_fast"),
+        (
+            "esmfold2",
+            ["--workflow", "gumbel", "--cycling-init", "gaussian"],
+            "esmfold2",
+        ),
+        (
+            "openbind0",
+            [
+                "--workflow",
+                "gumbel",
+                "--cycling-init",
+                "gaussian",
+                "--cycle-models",
+                "esmfold2",
+            ],
+            "esmfold2",
+        ),
+    ],
+)
+def test_explicit_framework_template_on_gumbel_rejects_unsupported_models(
+    model, extra, unsupported
+):
+    args = policy_args(model, *extra, "--framework-template", "parent.cif")
+    with pytest.raises(ValueError, match=f"unsupported for: {unsupported}"):
+        validate_antibody_template_default(args)
+
+
+@pytest.mark.parametrize(
+    ("target_cli", "target_kwargs", "extra", "api_kwargs", "match"),
+    [
+        (
+            ["--target-seq", "GGG"],
+            {"targets": ["GGG"]},
+            ["--hallucination-w-apo", "0.5"],
+            {"w_apo": 0.5},
+            "--hallucination-w-apo",
+        ),
+        (
+            ["--target-seq", "GGG"],
+            {"targets": ["GGG"]},
+            ["--hallucination-refresh-features-every", "5"],
+            {"refresh_features_every": 5},
+            "--hallucination-refresh-features-every",
+        ),
+        (
+            ["--ligand-smiles", "CCO"],
+            {"ligand_smiles": ["CCO"]},
+            ["--hallucination-ligand-masked-steps", "2"],
+            {"ligand_masked_steps": 2},
+            "--hallucination-ligand-masked-steps",
+        ),
+    ],
+)
+def test_partial_mask_antibody_hallucination_rejects_apo_and_refresh_before_gpu(
+    tmp_path, capsys, target_cli, target_kwargs, extra, api_kwargs, match
+):
+    from proteinhunters.hallucination import hallucinate
+
+    # CLI preflight rejects before GPU / output directory creation
+    with pytest.raises(SystemExit) as stop:
+        generate(
+            [
+                "--workflow",
+                "hallucination",
+                "--model",
+                "boltz2",
+                "--binder-type",
+                "antibody",
+                "--binder-seq",
+                "ACDEFGHIK",
+                *target_cli,
+                "--cdr-positions",
+                "3-4",
+                "--featurizer",
+                "f",
+                "--gradient-binary",
+                "g",
+                "--output",
+                str(tmp_path / "cli_run"),
+                *extra,
+            ]
+        )
+    assert stop.value.code == 2
+    assert match in capsys.readouterr().err
+    assert not (tmp_path / "cli_run").exists()
+
+    # Direct Python API also fails fast before creating output or calling featurizer
+    job = build(binder_sequence="ACDEFGHIK", **target_kwargs)
+    with pytest.raises(ValueError, match=match):
+        hallucinate(
+            json.dumps(job).encode(),
+            tmp_path / "api_run",
+            featurizer="missing",
+            gradient_binary="missing",
+            weights_root=str(tmp_path),
+            model="boltz2",
+            seed=0,
+            design_positions=[2, 3],
+            **api_kwargs,
+        )
+    assert not (tmp_path / "api_run").exists()
+
+
+def test_partial_mask_iterator_bounds_and_zero_steps(tmp_path, monkeypatch):
+    import numpy as np
+
+    from proteinhunters import hallucination as h
+
+    job = build(binder_sequence="ACDEFGHIK", targets=["GGG"])
+    raw = json.dumps(job).encode()
+    seen = []
+
+    def stub_prepare(job_bytes, output, **kwargs):
+        seen.append(kwargs.get("design_positions"))
+        output.mkdir(parents=True)
+        mask = np.array(
+            [
+                1 if i in (kwargs.get("design_positions") or range(9)) else 0
+                for i in range(9)
+            ]
+            + [0, 0, 0],
+            dtype="<i4",
+        )
+        (output / "model.bin").write_bytes(mask.tobytes())
+        (output / "model.idx").write_text(
+            "m batch.tokens 12\ni batch.designMask 0 12\n"
+        )
+        return output, {"fixture": True}
+
+    monkeypatch.setattr(h, "prepare_protein_design", stub_prepare)
+
+    # Full iterator is normalized once rather than consumed twice into []
+    h.hallucinate(
+        raw,
+        tmp_path / "iter_run",
+        featurizer="stub",
+        gradient_binary="stub",
+        weights_root=str(tmp_path),
+        model="boltz2",
+        seed=0,
+        steps=0,
+        design_positions=(i for i in range(9)),
+    )
+    assert seen == [list(range(9))]
+
+    # Zero-step control skips active-step restrictions even on partial masks
+    h.hallucinate(
+        raw,
+        tmp_path / "zero_step_run",
+        featurizer="stub",
+        gradient_binary="stub",
+        weights_root=str(tmp_path),
+        model="boltz2",
+        seed=0,
+        steps=0,
+        w_apo=0.5,
+        refresh_features_every=5,
+        design_positions=[2, 3],
+    )
+    assert seen[-1] == [2, 3]
+    ligand_raw = json.dumps(
+        build(binder_sequence="ACDEFGHIK", ligand_smiles=["CCO"])
+    ).encode()
+    h.hallucinate(
+        ligand_raw,
+        tmp_path / "zero_step_ligand_run",
+        featurizer="stub",
+        gradient_binary="stub",
+        weights_root=str(tmp_path),
+        model="boltz2",
+        seed=0,
+        steps=0,
+        ligand_masked_steps=2,
+        design_positions=[2, 3],
+    )
+    assert seen[-1] == [2, 3]
+
+    # Empty or out-of-range positions fail before creating output
+    for bad in ([], [0, 1, 2, 3, 4, 5, 6, 7, 99], [-1, 2]):
+        out = tmp_path / f"bad_{len(bad)}_{bad[0] if bad else 'empty'}"
+        with pytest.raises(ValueError, match="design_positions"):
+            h.hallucinate(
+                raw,
+                out,
+                featurizer="stub",
+                gradient_binary="stub",
+                weights_root=str(tmp_path),
+                model="boltz2",
+                seed=0,
+                design_positions=bad,
+            )
+        assert not out.exists()
+
+
+def test_partial_mask_implicit_esmfold2_refresh_preserves_fixed_and_target_rows(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+
+    from proteinhunters import hallucination as h
+    from proteinhunters import model_catalog
+    from proteinhunters.design_features import EsmcSequenceFeatures, FeatureArchive
+
+    job = build(binder_sequence="ACDEFGHIK", targets=["GGG"])
+    initial_ids = np.array(
+        [EsmcSequenceFeatures.TOKEN_IDS[aa] for aa in "ACDEFGHIKGGG"], dtype="<i4"
+    )
+    refreshed_ids = []
+
+    def stub_prepare(job_bytes, output, **kwargs):
+        positions = set(kwargs["design_positions"])
+        archive = FeatureArchive.__new__(FeatureArchive)
+        archive.entries = {
+            "meta/tokens": ("m", 12),
+            "meta/lm_rows": ("m", 12),
+            "design_mask": (
+                "i",
+                np.array([1 if i in positions else 0 for i in range(12)], dtype="<i4"),
+            ),
+            "lm/token_to_row": ("i", np.arange(12, dtype="<i4")),
+            "lm/ids": ("i", initial_ids.copy()),
+        }
+        archive.write(output)
+        return output, {"fixture": True}
+
+    class StubSession:
+        supports_feature_refresh = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def close(self):
+            pass
+
+        def refresh_features(self, path):
+            refreshed_ids.append(FeatureArchive(path).tensor("lm/ids", "i", 12).copy())
+            return True
+
+        def evaluate(self, pseudo, gradient=True, **kwargs):
+            derivative = np.broadcast_to(np.arange(20, dtype=np.float32), pseudo.shape)
+            return float((pseudo * derivative).sum()), derivative if gradient else None
+
+    monkeypatch.setattr(h, "prepare_protein_design", stub_prepare)
+    monkeypatch.setattr(h, "GradientSession", StubSession)
+    monkeypatch.setattr(
+        model_catalog,
+        "local_dependencies",
+        lambda root, model: [("esmc", tmp_path / "esmc" / "esmc.bin.zst", "stub")],
+    )
+
+    _, record = h.hallucinate(
+        json.dumps(job).encode(),
+        tmp_path / "ef2_run",
+        featurizer="stub",
+        gradient_binary="stub",
+        weights_root=str(tmp_path),
+        model="esmfold2",
+        seed=0,
+        steps=1,
+        design_positions=[2, 3],
+    )
+    assert record["status"] == "completed"
+    assert refreshed_ids
+    for ids in refreshed_ids:
+        # Fixed framework (0, 1, 4..8) and target (9..11) rows are untouched.
+        assert np.array_equal(
+            ids[[0, 1, 4, 5, 6, 7, 8, 9, 10, 11]],
+            initial_ids[[0, 1, 4, 5, 6, 7, 8, 9, 10, 11]],
+        )
 
 
 def test_missing_default_scaffold_fails_before_creating_output(tmp_path, capsys):

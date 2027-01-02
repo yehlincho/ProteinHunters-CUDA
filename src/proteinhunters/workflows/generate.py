@@ -32,6 +32,7 @@ from proteinhunters.hallucination import (
     default_recipe,
     hallucinate,
     validate_ligand_masking,
+    validate_partial_design_positions,
 )
 from proteinhunters.hallucination_recipes import (
     GENERATION_DEFAULTS,
@@ -1244,31 +1245,43 @@ def validate_antibody_template_default(args):
     """Require the requested antibody default unless conditioning is explicit."""
     if args.no_framework_template and args.framework_template:
         raise ValueError("--no-framework-template conflicts with --framework-template")
-    if args.binder_type != "antibody" or normalize_workflow(args.workflow) != "cycling":
+    workflow = normalize_workflow(args.workflow)
+    cycle_models = args.cycle_models or []
+    if isinstance(cycle_models, str):
+        cycle_models = [m.strip() for m in cycle_models.split(",") if m.strip()]
+    unsupported = {args.model, *cycle_models} - FRAMEWORK_TEMPLATE_MODELS
+    if args.framework_template and unsupported:
+        guidance = (
+            " Use --no-framework-template for explicit single-sequence antibody design."
+            if workflow == "cycling"
+            else " Omit --framework-template for unsupported models."
+        )
+        raise ValueError(
+            "Framework templates are unsupported for: "
+            + ", ".join(sorted(unsupported))
+            + "."
+            + guidance
+        )
+    if args.binder_type != "antibody" or workflow != "cycling":
         if args.no_framework_template and (
-            args.binder_type != "antibody"
-            or normalize_workflow(args.workflow) != "gumbel"
+            args.binder_type != "antibody" or workflow != "gumbel"
         ):
             raise ValueError("--no-framework-template requires antibody cycling design")
         return
-    if args.framework_template or not (
-        args.no_framework_template or args.framework_msa
+    if not (
+        args.framework_template or args.no_framework_template or args.framework_msa
     ):
-        unsupported = (
-            set([args.model] + (args.cycle_models or [])) - FRAMEWORK_TEMPLATE_MODELS
-        )
         if unsupported:
             raise ValueError(
                 "Framework templates are unsupported for: "
                 + ", ".join(sorted(unsupported))
                 + ". Use --no-framework-template for explicit single-sequence antibody design."
             )
-        if not args.framework_template:
-            raise ValueError(
-                "Antibody cycling defaults to single-sequence input with a masked framework template. "
-                "Supply --framework-template parent.pdb (and --framework-template-chain when needed), "
-                "or explicitly opt out with --no-framework-template."
-            )
+        raise ValueError(
+            "Antibody cycling defaults to single-sequence input with a masked framework template. "
+            "Supply --framework-template parent.pdb (and --framework-template-chain when needed), "
+            "or explicitly opt out with --no-framework-template."
+        )
 
 
 # The options most runs set. `--help` shows only these and `--help-all` shows every option.
@@ -2687,6 +2700,23 @@ def main(argv=None):
             for position, identity in requirements.fixed.items()
         ):
             parser.error("Motif identity conflicts with the fixed antibody framework")
+        if args.workflow == "hallucination":
+            binder_len = len(template["sequences"][0]["protein"]["sequence"])
+            all_fixed = {**fixed, **requirements.fixed}
+            cdr_design_positions = sorted(
+                i for i in range(binder_len) if i not in all_fixed
+            )
+            try:
+                validate_partial_design_positions(
+                    template,
+                    cdr_design_positions,
+                    steps=args.hallucination_steps,
+                    w_apo=args.hallucination_w_apo or 0.0,
+                    refresh_features_every=args.hallucination_refresh_features_every,
+                    ligand_masked_steps=args.hallucination_ligand_masked_steps,
+                )
+            except ValueError as error:
+                parser.error(str(error))
     elif args.cdr_positions:
         parser.error("--cdr-positions requires --binder-type antibody")
     if (

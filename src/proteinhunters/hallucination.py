@@ -289,6 +289,57 @@ class ResidentHallucinationPool:
         return worker, False
 
 
+def validate_partial_design_positions(
+    job,
+    design_positions,
+    *,
+    steps=1,
+    w_apo=0.0,
+    refresh_features_every=None,
+    ligand_masked_steps=0,
+):
+    """Normalize design_positions once and reject options requiring a full binder mask."""
+    if design_positions is None:
+        return None
+    entities = job.get("sequences") or []
+    binder = next(iter(entities[0].values()), {}) if entities else {}
+    binder_seq = binder.get("sequence", "")
+    normalized = []
+    for position in design_positions:
+        if isinstance(position, (bool, np.bool_)) or not isinstance(
+            position, (int, np.integer)
+        ):
+            raise ValueError(
+                f"design_positions entries must be integers, got {position!r}"
+            )
+        normalized.append(int(position))
+    normalized = sorted(set(normalized))
+    if not normalized:
+        raise ValueError("design_positions must not be empty")
+    if normalized[0] < 0 or normalized[-1] >= len(binder_seq):
+        raise ValueError(
+            f"design_positions out of range for binder length {len(binder_seq)}"
+        )
+    if len(normalized) == len(binder_seq) or steps == 0:
+        return normalized
+    if w_apo:
+        raise ValueError(
+            "--hallucination-w-apo requires full-binder design and is unsupported "
+            "with partial CDR-only design_positions masks"
+        )
+    if ligand_masked_steps:
+        raise ValueError(
+            "--hallucination-ligand-masked-steps requires full-binder design and is "
+            "unsupported with partial CDR-only design_positions masks"
+        )
+    if refresh_features_every:
+        raise ValueError(
+            "--hallucination-refresh-features-every requires full-binder design and "
+            "is unsupported with partial CDR-only design_positions masks"
+        )
+    return normalized
+
+
 def hallucinate(
     job,
     output,
@@ -369,6 +420,14 @@ def hallucinate(
         target_plan=target_plan,
         refresh_features_every=requested_refresh_features_every,
         model=model,
+    )
+    design_positions = validate_partial_design_positions(
+        original,
+        design_positions,
+        steps=steps,
+        w_apo=w_apo,
+        refresh_features_every=requested_refresh_features_every,
+        ligand_masked_steps=ligand_masked_steps,
     )
     requirements.validate(original)
     contexts = target_plan.contexts(original)
@@ -477,7 +536,6 @@ def hallucinate(
     try:
         preparation_options = {"fold_bundle": bundle} if model in EF2_FEATURE else {}
         if design_positions is not None:
-            design_positions = sorted({int(p) for p in design_positions})
             preparation_options["design_positions"] = design_positions
         can_pool = (
             resident_pool is not None
