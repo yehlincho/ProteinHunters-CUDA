@@ -8,6 +8,7 @@ import json
 import math
 import os
 import shutil
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -699,6 +700,48 @@ def build_parser():
     return parser
 
 
+def _read_summary_dict(path):
+    if not path.is_file():
+        return None
+    with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+        data = json.loads(path.read_text())
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _sanitize_json_value(value):
+    """Replace non-finite floats so strict allow_nan=False writes never crash."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value), True
+    if isinstance(value, dict):
+        sanitized = {}
+        had_nonfinite = False
+        for key, item in value.items():
+            clean_item, nonfinite = _sanitize_json_value(item)
+            sanitized[key] = clean_item
+            had_nonfinite = had_nonfinite or nonfinite
+        return sanitized, had_nonfinite
+    if isinstance(value, (list, tuple)):
+        sanitized = []
+        had_nonfinite = False
+        for item in value:
+            clean_item, nonfinite = _sanitize_json_value(item)
+            sanitized.append(clean_item)
+            had_nonfinite = had_nonfinite or nonfinite
+        return sanitized, had_nonfinite
+    return value, False
+
+
+def _parse_unit_score(value):
+    if isinstance(value, bool):
+        raise ValueError(f"expected float in [0, 1], got bool {value!r}")
+    score = float(value)
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError(f"expected finite score in [0, 1], got {value!r}")
+    return score
+
+
 def parse_validation_models(model_arg, models_arg):
     """Parse --model / --models into an ordered, deduplicated list of validator names."""
     if model_arg and models_arg:
@@ -708,10 +751,28 @@ def parse_validation_models(model_arg, models_arg):
         return []
     parts = [part.strip() for part in str(raw).split(",") if part.strip()]
     seen = []
+    aliased = []
+    duplicates = []
     for part in parts:
         resolved = "openbind0" if part == "openfold3" else part
-        if resolved not in seen:
+        if resolved != part:
+            aliased.append(f"{part}->{resolved}")
+        if resolved in seen:
+            duplicates.append(part)
+        else:
             seen.append(resolved)
+    if duplicates or (len(parts) > 1 and aliased):
+        details = []
+        if aliased:
+            details.append("aliased " + ", ".join(aliased))
+        if duplicates:
+            details.append("deduplicated " + ", ".join(duplicates))
+        print(
+            f"[predict] Warning: validator list {','.join(parts)!r} resolved to "
+            f"{', '.join(seen)} ({'; '.join(details)}).",
+            file=sys.stderr,
+            flush=True,
+        )
     return seen
 
 
@@ -724,6 +785,18 @@ def _run_multi_validator(args, models):
             + ", ".join(unknown)
             + ". Available models: "
             + ", ".join(sorted(MODELS))
+        )
+    if (
+        args.binary
+        and any(m in EF2_FEATURE for m in models)
+        and any(m not in EF2_FEATURE for m in models)
+    ):
+        print(
+            f"[predict] Warning: --binary {args.binary} applies to every child "
+            f"validator ({', '.join(models)}), which mixes ESMFold2 and AF3-family "
+            "models; omit --binary to let each validator resolve its default binary.",
+            file=sys.stderr,
+            flush=True,
         )
     args.output.mkdir(parents=True, exist_ok=False)
     per_validator = {}
@@ -789,43 +862,159 @@ def _run_multi_validator(args, models):
             sub_argv.append("--msa-refresh")
         if getattr(args, "msa_timeout", None) is not None:
             sub_argv.extend(["--msa-timeout", str(args.msa_timeout)])
+        if args.binary:
+            sub_argv.extend(["--binary", str(args.binary)])
         if args.weights_root:
             sub_argv.extend(["--weights-root", str(args.weights_root)])
+        child_error = None
         try:
             main(sub_argv)
-            sub_summary = json.loads((sub_out / "summary.json").read_text())
+        except SystemExit as exc:
+            if exc.code not in (None, 0):
+                child_error = f"Validator exited with code {exc.code}"
         except Exception as exc:  # noqa: BLE001
+            child_error = str(exc)
+
+        loaded = _read_summary_dict(sub_out / "summary.json")
+        if loaded is not None:
+            sub_summary, had_nonfinite = _sanitize_json_value(loaded)
+            issues = []
+            if child_error is not None:
+                issues.append(child_error)
+            if had_nonfinite:
+                issues.append("Validator summary.json contained non-finite values")
+            raw_complete = sub_summary.get("all_complete")
+            if type(raw_complete) is not bool:
+                issues.append(
+                    f"Validator summary.json all_complete must be bool, got {raw_complete!r}"
+                )
+            raw_rows = sub_summary.get("rows")
+            if not isinstance(raw_rows, list) or not all(
+                isinstance(r, dict) for r in raw_rows
+            ):
+                issues.append("Validator summary.json rows must be a list of objects")
+                sub_summary["rows"] = (
+                    [r for r in raw_rows if isinstance(r, dict)]
+                    if isinstance(raw_rows, list)
+                    else []
+                )
+            else:
+                valid_rows = []
+                bad_rows = False
+                for r in raw_rows:
+                    tf_flag = r.get("template_free_secondary")
+                    if (
+                        isinstance(r.get("source"), str)
+                        and type(r.get("complete")) is bool
+                        and (tf_flag is None or type(tf_flag) is bool)
+                    ):
+                        valid_rows.append(r)
+                    else:
+                        bad_rows = True
+                if bad_rows:
+                    issues.append(
+                        "Validator summary.json contains malformed row fields"
+                    )
+                if raw_complete is True:
+                    completed_primary = {
+                        r["source"]
+                        for r in valid_rows
+                        if r["complete"] is True
+                        and not r.get("template_free_secondary")
+                    }
+                    missing_designs = [
+                        str(d) for d in args.design if str(d) not in completed_primary
+                    ]
+                    if missing_designs:
+                        issues.append(
+                            "Validator summary.json missing completed primary row(s): "
+                            + ", ".join(missing_designs)
+                        )
+            if issues:
+                all_complete = False
+                sub_summary["all_complete"] = False
+                sub_summary["error"] = "; ".join(issues)
+        else:
             all_complete = False
-            sub_summary = {"all_complete": False, "error": str(exc), "rows": []}
+            sub_summary = {
+                "all_complete": False,
+                "error": child_error
+                or "Validator completed without writing a readable summary.json",
+                "rows": [],
+            }
         per_validator[model_name] = sub_summary
-        if not sub_summary.get("all_complete"):
+        if sub_summary.get("all_complete") is not True:
             all_complete = False
 
     # Build per-design consensus table across all validators
     consensus = []
+    metric_errors = []
     for design in args.design:
         key = str(design)
         iptms = {}
         plddts = {}
         for model_name in models:
-            for row in per_validator[model_name].get("rows", []):
-                if (
-                    row.get("source") == key
-                    and row.get("complete")
-                    and not row.get("template_free_secondary")
+            rows = per_validator[model_name].get("rows")
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                tf_flag = row.get("template_free_secondary")
+                if not (
+                    isinstance(row, dict)
+                    and isinstance(row.get("source"), str)
+                    and row["source"] == key
+                    and row.get("complete") is True
+                    and (tf_flag is None or tf_flag is False)
                 ):
-                    mpath = Path(row["metrics"])
-                    if mpath.is_file():
-                        md = json.loads(mpath.read_text())
-                        if md.get("iptm") is not None:
-                            iptms[model_name] = float(md["iptm"])
-                        if md.get("binder_plddt") is not None:
-                            plddts[model_name] = float(md["binder_plddt"])
+                    continue
+                raw_metrics = row.get("metrics")
+                if not raw_metrics:
+                    all_complete = False
+                    metric_errors.append(
+                        {
+                            "validator": model_name,
+                            "source": key,
+                            "field": "metrics",
+                            "error": "completed row missing metrics path",
+                        }
+                    )
+                    continue
+                try:
+                    md = json.loads(Path(raw_metrics).read_text())
+                    if not isinstance(md, dict) or not md:
+                        raise ValueError("metrics.json must be a non-empty JSON object")
+                except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                    all_complete = False
+                    metric_errors.append(
+                        {
+                            "validator": model_name,
+                            "source": key,
+                            "field": "metrics",
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                for field, target in (("iptm", iptms), ("binder_plddt", plddts)):
+                    if md.get(field) is None:
+                        continue
+                    try:
+                        target[model_name] = _parse_unit_score(md[field])
+                    except (OverflowError, ValueError, TypeError) as exc:
+                        all_complete = False
+                        metric_errors.append(
+                            {
+                                "validator": model_name,
+                                "source": key,
+                                "field": field,
+                                "error": str(exc),
+                            }
+                        )
         consensus.append(
             {
                 "source": key,
                 "validators_completed": len(iptms),
                 "validators_total": len(models),
+                "quorum_complete": len(iptms) == len(models),
                 "per_model_iptm": iptms,
                 "mean_iptm": (sum(iptms.values()) / len(iptms)) if iptms else None,
                 "min_iptm": min(iptms.values()) if iptms else None,
@@ -834,15 +1023,15 @@ def _run_multi_validator(args, models):
                 ),
             }
         )
-    write(
-        args.output / "summary.json",
-        {
-            "validators": models,
-            "per_validator": per_validator,
-            "consensus": consensus,
-            "all_complete": all_complete,
-        },
-    )
+    summary_payload = {
+        "validators": models,
+        "per_validator": per_validator,
+        "consensus": consensus,
+        "all_complete": all_complete,
+    }
+    if metric_errors:
+        summary_payload["metric_errors"] = metric_errors
+    write(args.output / "summary.json", summary_payload)
     if not all_complete:
         raise RuntimeError(
             "One or more multi-validator predictions failed; partial evidence retained"
